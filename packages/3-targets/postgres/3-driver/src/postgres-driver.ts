@@ -152,8 +152,11 @@ function isStalePreparedStatementError(error: unknown): boolean {
   return (code === '26000' || code === '0A000') && !wasRaisedInsideFunction(error.cause);
 }
 
+/** The server gives an error from inside a function a context. It gives the refusal of a plan one too, when it logs parameters, but that refusal always comes from the same routine of the server. */
 function wasRaisedInsideFunction(cause: unknown): boolean {
-  return isPostgresError(cause) && cause.where !== undefined;
+  return (
+    isPostgresError(cause) && cause.where !== undefined && cause.routine !== 'RevalidateCachedQuery'
+  );
 }
 
 class AsyncMutex {
@@ -208,19 +211,15 @@ function normalizeStatementError(client: ClientBase, error: unknown): Error {
   return normalized;
 }
 
-/** Clients on which the server may hold a transaction open that nobody will end, because the wait for its `BEGIN` ended without an answer, as when `query_timeout` passes. A write sent on such a client would be reported as done and never be stored, so the client takes no more statements and is closed instead of released. */
+/** Clients on which the server may hold a transaction open that nobody will end, because the wait for a `BEGIN`, `COMMIT`, `ROLLBACK` or `ROLLBACK TO SAVEPOINT` ended without an answer, as when `query_timeout` passes. pg may not even have sent it: it drops a statement that times out while an earlier one still runs. A write on such a client would be reported as done and never be stored, so the client takes no more statements and is closed instead of released. */
 const mayHoldTransaction = new WeakSet<ClientBase>();
 
-/** Whether `error` ended the wait for a statement that the server may still run. */
-function leftUnanswered(client: ClientBase, error: unknown): boolean {
-  return !isPostgresError(error) && !hasLostConnection(client);
-}
-
-async function sendBegin(client: ClientBase, sql: string): Promise<void> {
+/** Sends a statement that starts or ends a transaction. The caller holds the client's query lock, so a statement that waits for the lock already finds the client marked. */
+async function sendTransactionStatement(client: ClientBase, sql: string): Promise<PgQueryResult> {
   try {
-    await client.query(sql);
+    return await client.query(sql);
   } catch (error) {
-    if (leftUnanswered(client, error)) mayHoldTransaction.add(client);
+    if (!isPostgresError(error) && !hasLostConnection(client)) mayHoldTransaction.add(client);
     throw error;
   }
 }
@@ -500,7 +499,7 @@ abstract class PostgresQueryable<C extends PoolClient | Client = PoolClient | Cl
     // The caller (runQuery) already holds the per-client query lock for the
     // whole stream span, so the BEGIN…COMMIT wrap cannot interleave with any
     // other query on this client.
-    await sendBegin(client, 'BEGIN');
+    await sendTransactionStatement(client, 'BEGIN');
     let streamFailed = false;
     try {
       yield* this.executeWithCursor(client, request.sql, request.params, cursorBatchSize, name);
@@ -525,7 +524,7 @@ abstract class PostgresQueryable<C extends PoolClient | Client = PoolClient | Cl
   // `finally` block.
   private async commitStreamSpan(client: ClientBase, streamFailed: boolean): Promise<void> {
     try {
-      await client.query('COMMIT');
+      await sendTransactionStatement(client, 'COMMIT');
     } catch (commitError) {
       if (!streamFailed) {
         throw commitError;
@@ -625,8 +624,6 @@ interface SharedTransactionState {
   open: boolean;
   /** A BEGIN the driver sent has not been ended by a COMMIT or ROLLBACK that succeeded. */
   unfinishedOnServer: boolean;
-  /** The last `COMMIT` or `ROLLBACK` got no answer. pg may never have sent it: it drops a statement that times out while an earlier one still runs. */
-  endUnanswered: boolean;
 }
 
 class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection {
@@ -646,7 +643,7 @@ class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection 
     this.#connection = connection;
     this.#onRelease = onRelease;
     this.#onDestroy = onDestroy;
-    this.#txState = txState ?? { open: false, unfinishedOnServer: false, endUnanswered: false };
+    this.#txState = txState ?? { open: false, unfinishedOnServer: false };
   }
 
   override acquireClient(): Promise<PoolClient | Client> {
@@ -675,7 +672,9 @@ class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection 
     const releaseLock = await acquireClientQueryLock(this.#connection);
     try {
       assertClientUsable(this.#connection);
-      await sendBegin(this.#connection, sql).catch(rethrowClientError(this.#connection));
+      await sendTransactionStatement(this.#connection, sql).catch(
+        rethrowClientError(this.#connection),
+      );
       firstFailureSinceLastSuccess.delete(this.#connection);
     } finally {
       releaseLock();
@@ -690,17 +689,13 @@ class PostgresConnectionImpl extends PostgresQueryable implements SqlConnection 
       },
       () => {
         this.#txState.unfinishedOnServer = false;
-        this.#txState.endUnanswered = false;
-      },
-      () => {
-        this.#txState.endUnanswered = true;
       },
     );
   }
 
   async release(): Promise<void> {
     const conn = this.#connection;
-    if (mayHoldTransaction.has(conn) || this.#txState.endUnanswered) {
+    if (mayHoldTransaction.has(conn)) {
       return this.destroy(unansweredTransactionClosure());
     }
     if ('release' in conn) {
@@ -745,20 +740,17 @@ class PostgresTransactionImpl extends PostgresQueryable implements SqlTransactio
   #connection: PoolClient | Client;
   #onSettled: (() => void) | undefined;
   readonly #onEnded: () => void;
-  readonly #onEndUnanswered: () => void;
 
   constructor(
     connection: PoolClient | Client,
     options: ConnectionOptions,
     onSettled: () => void,
     onEnded: () => void,
-    onEndUnanswered: () => void,
   ) {
     super(options);
     this.#connection = connection;
     this.#onSettled = onSettled;
     this.#onEnded = onEnded;
-    this.#onEndUnanswered = onEndUnanswered;
   }
 
   override acquireClient(): Promise<PoolClient | Client> {
@@ -772,11 +764,6 @@ class PostgresTransactionImpl extends PostgresQueryable implements SqlTransactio
   protected override inExplicitTransaction(): boolean {
     return true;
   }
-
-  readonly #rethrowEndError = (error: unknown): never => {
-    if (leftUnanswered(this.#connection, error)) this.#onEndUnanswered();
-    throw normalizePgClientError(this.#connection, error);
-  };
 
   #settle(): void {
     const onSettled = this.#onSettled;
@@ -793,7 +780,9 @@ class PostgresTransactionImpl extends PostgresQueryable implements SqlTransactio
     const releaseLock = await acquireClientQueryLock(this.#connection);
     try {
       assertClientUsable(this.#connection);
-      const result = await this.#connection.query('COMMIT').catch(this.#rethrowEndError);
+      const result = await sendTransactionStatement(this.#connection, 'COMMIT').catch(
+        rethrowClientError(this.#connection),
+      );
       this.#onEnded();
       if (result.command === 'ROLLBACK') {
         throw transactionRolledBackError(firstFailureSinceLastSuccess.get(this.#connection));
@@ -808,7 +797,9 @@ class PostgresTransactionImpl extends PostgresQueryable implements SqlTransactio
     const releaseLock = await acquireClientQueryLock(this.#connection);
     try {
       assertClientUsable(this.#connection);
-      await this.#connection.query('ROLLBACK').catch(this.#rethrowEndError);
+      await sendTransactionStatement(this.#connection, 'ROLLBACK').catch(
+        rethrowClientError(this.#connection),
+      );
       this.#onEnded();
     } finally {
       releaseLock();
@@ -848,7 +839,12 @@ class PostgresSavepointImpl extends PostgresQueryable implements SqlTransaction 
   }
 
   async rollback(): Promise<void> {
-    await sendSavepointStatement(this.#connection, `ROLLBACK TO SAVEPOINT ${this.#name}`);
+    // Without an answer, a later COMMIT could store what this should have undone.
+    await sendSavepointStatement(
+      this.#connection,
+      `ROLLBACK TO SAVEPOINT ${this.#name}`,
+      sendTransactionStatement,
+    );
   }
 
   async savepoint(name: string): Promise<SqlTransaction> {
@@ -856,11 +852,15 @@ class PostgresSavepointImpl extends PostgresQueryable implements SqlTransaction 
   }
 }
 
-async function sendSavepointStatement(connection: PoolClient | Client, sql: string): Promise<void> {
+async function sendSavepointStatement(
+  connection: PoolClient | Client,
+  sql: string,
+  send = (client: ClientBase, statement: string) => client.query(statement),
+): Promise<void> {
   const releaseLock = await acquireClientQueryLock(connection);
   try {
     assertClientUsable(connection);
-    await connection.query(sql).catch(rethrowStatementError(connection));
+    await send(connection, sql).catch(rethrowStatementError(connection));
     firstFailureSinceLastSuccess.delete(connection);
   } finally {
     releaseLock();
@@ -1021,11 +1021,7 @@ class PostgresDirectDriverImpl
   // Shared with every connection this driver hands out: one socket means a
   // driver-level query must know when a connection's transaction is open, or
   // the cursor portal-protection wrap would COMMIT the caller's transaction.
-  readonly #txState: SharedTransactionState = {
-    open: false,
-    unfinishedOnServer: false,
-    endUnanswered: false,
-  };
+  readonly #txState: SharedTransactionState = { open: false, unfinishedOnServer: false };
 
   constructor(
     options: PostgresDriverOptions & {
@@ -1125,24 +1121,11 @@ class PostgresDirectDriverImpl
   async #giveUpSuppliedClient(): Promise<void> {
     markClientAbandoned(this.directClient);
     await closeClientStreams(this.directClient).catch(() => undefined);
-    if (mayHoldTransaction.has(this.directClient)) {
-      // Without a time limit, because pg drops a statement that times out before it is sent.
-      void this.directClient
-        .query(timedStatement({ text: 'ROLLBACK' }, LONGEST_TIMER_MILLIS))
-        .catch(() => undefined);
-      return;
-    }
-    if (this.#txState.unfinishedOnServer)
-      await this.#rollbackUnderQueryLock().catch(() => undefined);
-  }
-
-  async #rollbackUnderQueryLock(): Promise<void> {
-    const releaseLock = await acquireClientQueryLock(this.directClient);
-    try {
-      await this.directClient.query('ROLLBACK');
-    } finally {
-      releaseLock();
-    }
+    if (!this.#txState.unfinishedOnServer && !mayHoldTransaction.has(this.directClient)) return;
+    // Not awaited, and without a time limit: pg sends it before anything the application sends on its client from now on, however long the server takes, and drops a statement that times out before it is sent.
+    void this.directClient
+      .query(timedStatement({ text: 'ROLLBACK' }, LONGEST_TIMER_MILLIS))
+      .catch(() => undefined);
   }
 
   // A pg.Client cannot be reused after its connection dies or a connect fails, so the driver
