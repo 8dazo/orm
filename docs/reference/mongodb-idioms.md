@@ -416,7 +416,7 @@ db.logs.insertOne(logEntry, { writeConcern: { w: 0 } })
 
 MongoDB developers are accustomed to configuring behavior via connection string parameters: replica set name, read preference, auth mechanism, TLS, etc.
 
-**PN implication**: The adapter/driver layer passes these through. PN doesn't abstract over MongoDB's connection model.
+**PN implication**: The adapter/driver layer passes these through. PN doesn't abstract over MongoDB's connection model. The Prisma CLI's commands are the exception for read preference: they always read from the primary.
 
 ---
 
