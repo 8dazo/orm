@@ -684,6 +684,7 @@ describe('MongoMigrationRunner, a document rewrite without the privilege to skip
         databaseUnchanged: true,
       },
     });
+    expect(result.assertNotOk().cause).toBe(harness.driver.failureError);
   });
 
   it('fails a rewrite that MongoDB stops partway on a duplicate key, naming the index to resolve', async () => {
@@ -715,6 +716,7 @@ describe('MongoMigrationRunner, a document rewrite without the privilege to skip
         databaseUnchanged: false,
       },
     });
+    expect(result.assertNotOk().cause).toBe(harness.driver.failureError);
   });
 
   it('fails a rewrite that MongoDB stops partway for another reason, without claiming a re-run finishes it', async () => {
@@ -745,6 +747,30 @@ describe('MongoMigrationRunner, a document rewrite without the privilege to skip
         databaseUnchanged: false,
       },
     });
+    expect(result.assertNotOk().cause).toBe(harness.driver.failureError);
+  });
+
+  it('fails a cast that meets a value MongoDB cannot convert, with the error MongoDB gave as its cause', async () => {
+    const harness = makeHarness();
+    harness.driver.queueResponse([{ _id: 1 }]);
+    const conversion = new MongoServerError({
+      ok: 0,
+      code: 241,
+      codeName: 'ConversionFailure',
+      errmsg: "Failed to parse number 'G1' in $convert",
+    });
+    harness.driver.failUpdateManyWith(conversion);
+
+    const result = await execute(harness, [
+      castField({ collection: 'users', field: 'code', from: ['string'], to: 'int' }),
+    ]);
+
+    expect(result.assertNotOk()).toMatchObject({
+      message:
+        'Operation field.users.code.cast(int) failed: a value of field "code" in collection users cannot be cast to int',
+      meta: { failedTypeChange: { by: 'cast', reason: 'value' } },
+    });
+    expect(result.assertNotOk().cause).toBe(conversion);
   });
 
   it('gives a data transform whose run skips validation the same advice', async () => {

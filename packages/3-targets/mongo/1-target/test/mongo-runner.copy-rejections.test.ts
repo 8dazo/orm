@@ -54,6 +54,7 @@ describe('MongoMigrationRunner, a copy in a data transform that the target colle
         collection: 'members',
       },
     });
+    expect(result.assertNotOk().cause).toBe(harness.driver.failureError);
   });
 
   it('names the option that skips validation when a later operation of the migration updates the validator', async () => {
@@ -655,6 +656,7 @@ describe('MongoMigrationRunner, a copy in a data transform that the target colle
         'Operation data_transform.move User to members failed: MongoDB error 11000 (DuplicateKey): E11000 duplicate key error',
       why: expect.not.stringContaining('bypassDocumentValidation'),
     });
+    expect(result.assertNotOk().cause).toBe(harness.driver.failureError);
   });
 });
 

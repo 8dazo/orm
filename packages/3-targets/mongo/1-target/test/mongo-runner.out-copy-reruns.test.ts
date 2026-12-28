@@ -114,6 +114,7 @@ describe('MongoMigrationRunner, a stop after a copy that ends in $out', () => {
       message: `Operation ${deletion.id} failed: MongoDB error 2 (BadValue): bad value`,
       why: `Documents the delete removed before the error stay removed. Fix what MongoDB names, then run the command again. An operation whose check shows it already ran is skipped; an operation with no check, such as a copy in a dataTransform, runs again. ${unfinished} The operations that ran before the failure stay applied.`,
     });
+    expect(result.assertNotOk().cause).toBe(badValue);
   });
 
   it('gives the same advice when the delete throws, as a lost connection does', async () => {

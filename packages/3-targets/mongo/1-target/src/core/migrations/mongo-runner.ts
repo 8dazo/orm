@@ -421,7 +421,12 @@ function runSkips(checks: MigrationRunnerExecutionChecks | undefined): boolean {
 function runnerFailure(
   code: MongoMigrationRunnerErrorCode,
   summary: string,
-  options?: { readonly why?: string; readonly meta?: MigrationRunnerFailureMeta },
+  options?: {
+    readonly why?: string;
+    readonly meta?: MigrationRunnerFailureMeta;
+    /** The error the failure reports in its own words, such as MongoDB's. */
+    readonly cause?: unknown;
+  },
 ): MongoMigrationRunnerResult {
   return notOk(migrationRunnerFailure(code, summary, options));
 }
@@ -1484,6 +1489,7 @@ function bypassValidationRefusal(
         mongoCode: MONGO_UNAUTHORIZED,
         codeName,
       },
+      cause: error,
     },
   );
 }
@@ -1623,6 +1629,7 @@ function indexBuildFailure(
         collection: command.collection,
         ...(duplicate === undefined ? {} : { duplicateKey: duplicate }),
       },
+      cause: error,
     },
   );
 }
@@ -1654,6 +1661,7 @@ function compoundWildcardFailure(
         index: command.name ?? defaultMongoIndexName(command.keys),
         collection: command.collection,
       },
+      cause: error,
     },
   );
 }
@@ -2090,6 +2098,7 @@ function rewriteFailure(
             ...(typeof codeName === 'string' ? { codeName } : {}),
             collection: name,
           },
+          cause: error,
         },
       );
     }
@@ -2113,6 +2122,7 @@ function rewriteFailure(
             ...(typeof codeName === 'string' ? { codeName } : {}),
             collection: name,
           },
+          cause: error,
         },
       );
     }
@@ -2123,6 +2133,7 @@ function rewriteFailure(
           {
             why: `MongoDB stopped the data transform's update: ${reason}. Documents it updated before that value stay updated. Until a re-run finishes, a document the update already changed may no longer fit the collection's current validator, so updates to it fail. ${updateRerunText(op, plan)} ${position.source === 'appMigration' ? rerunText("Fix the update in the migration's migration.ts; then run that migration.ts with node; then run the command again", ranBefore(position, position.operationIndex + 1)) : `${noMigrationTs(position.source)}${rerunText('Fix the value MongoDB names in the database; then run the command again', ranBefore(position, position.operationIndex + 1))}`}`,
             meta: { operationId: op.id, mongoCode },
+            cause: error,
           },
         )
       : runnerFailure(
@@ -2135,6 +2146,7 @@ function rewriteFailure(
               mongoCode,
               ...(typeof codeName === 'string' ? { codeName } : {}),
             },
+            cause: error,
           },
         );
   }
@@ -2149,6 +2161,7 @@ function rewriteFailure(
           mongoCode,
           ...(typeof codeName === 'string' ? { codeName } : {}),
         },
+        cause: error,
       },
     );
   }
@@ -2170,6 +2183,7 @@ function rewriteFailure(
           mongoCode,
           ...(typeof codeName === 'string' ? { codeName } : {}),
         },
+        cause: error,
       },
     );
   }
@@ -2191,6 +2205,7 @@ function rewriteFailure(
           operationIndex: position.operationIndex,
         },
       },
+      cause: error,
     },
   );
 }

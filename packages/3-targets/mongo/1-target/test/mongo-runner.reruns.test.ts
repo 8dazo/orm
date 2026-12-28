@@ -247,6 +247,7 @@ describe('MongoMigrationRunner, a stop after a copy, which has no check', () => 
       const result = await execute(harness, [copy, operation]);
 
       expect(failureFields(result.assertNotOk()).why).toContain(`${says} ${runsAgain}`);
+      expect(result.assertNotOk().cause).toBe(options?.ddlError ?? harness.driver.failureError);
     },
   );
 });
@@ -348,6 +349,7 @@ describe("MongoMigrationRunner, a data transform's update that stops part way", 
       ]);
 
       expect(failureFields(result.assertNotOk()).why).toBe(why);
+      expect(result.assertNotOk().cause).toBe(error);
     },
   );
 

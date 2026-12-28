@@ -86,6 +86,11 @@ export class StubMongoDriver implements MongoQueryable {
 
   constructor(private readonly log?: EventLog) {}
 
+  /** The error the driver is set to throw, if any. */
+  get failureError(): unknown {
+    return this.failure?.error;
+  }
+
   failUpdateManyWith(error: unknown): void {
     this.failure = { kind: 'updateMany', error, passes: 0, once: false };
   }
@@ -331,6 +336,7 @@ export function makeContract(profileHash: string): MongoContract {
   // `introspectSchema` stub produces a passing verify.
   return {
     profileHash,
+    domain: { namespaces: {} },
     storage: {
       storageHash: 'dest',
       namespaces: {
